@@ -62,6 +62,93 @@ native stratum path and the SV2 path, rather than duplicating.
    guard becomes the real backstop once `MAX_PAYOUT_OUTPUTS` is raised toward the
    ~500 bitcoind output limit. See `sv2-integration.md` §4.2 and `edca-payouts.md` §3.
 
+### A2b. Lazy Transaction Fetch (Phase 2 of Issue 1)
+
+**Depends on:** Issue 1 (GlobalJobStore) — ✅ merged — **and** v0.1 data showing the
+residual job-store memory actually matters. **Gate now measured (2026-11-24):
+~34 MB worst case → A2b deferred** (see "Gate — measured" below).
+
+**What it is:** `GlobalJobStore` stores `Arc<JobDetails>`, and `JobDetails` holds an
+**owned** `stratum::BlockTemplate` whose `transactions: Vec<Transaction>` are only
+needed if a miner finds a *full Bitcoin-difficulty* block (to rebuild the block for
+submission). A2b drops those transactions from the stored template and fetches them
+**lazily** at submit time from the `template_cache`
+(`Arc<Mutex<HashMap<TemplateId, Arc<ipc::client::BlockTemplate>>>>` in
+`ipc_template_consumer`) via the `template_id` on `DownstreamClient`. Memory per job
+~500 kB → ~5 kB.
+
+**Verified against dev (2026-11-24):** not implemented. `handle_submit` rebuilds the
+block from `submitted_job.blocktemplate.transactions.clone()` (stratum.rs:960). The
+duplication is **real** — the job store's `stratum::BlockTemplate` and the cache's
+`ipc::client::BlockTemplate` are separate owned copies — so A2b does free the
+job-store copy. **Plumbing cost:** `template_cache` is **not** reachable from
+`handle_submit` today (it lives in `ipc_template_consumer`/lib.rs); threading it into
+the submit path is the real work, not the fetch itself.
+
+**Is it worth it? — not at v0.1 scale (measured).** After Issue 1, the job store holds
+`GLOBAL_JOB_STORE_CAPACITY = 20` templates. A near-full block carries **~1.72 MB** of
+transaction data (earlier ~500 kB/job estimate was low — that's the coinbase+overhead,
+not a full block's txs), so the worst case is 20 × 1.72 MB = **~34 MB**. A2b reclaims
+that down to kilobytes, but ~34 MB is modest next to the **`template_cache` (90
+templates ≈ 45 MB)** — which A2b does **not** touch (it's the lazy-fetch *source*) —
+and the overall node footprint. A2b only removes the 20-template duplication.
+
+**Gate — measured (2026-11-24):** built the measurement as PR branch
+`feat/job-store-memory-instrumentation` (worktree `.worktrees/jobstore-mem`), documented
+in `docs/job_store_memory_measurement.md`. Added `GlobalJobStore::transaction_bytes()`
+(sums `tx.total_size()` over all held templates). Two measurement methods:
+1. **Deterministic test** (`a2b_job_store_memory_measurement`, primary) — seeds the store
+   with full-block-sized templates (~1.8 MB each), fills to capacity 20, reads back
+   `transaction_bytes()`. No node/mempool, reruns anywhere. **Result: per-template
+   1.72 MB, steady-state 34.34 MB worst case** (20 *distinct* full blocks; templates are
+   Arc-shared across job_ids but their tx vectors are not deduplicated).
+2. **Live `info!` log** on insert (`jobs_held` / `job_store_tx_bytes`, secondary) — for a
+   running node to report the *real deduped* figure, which sits below the 34 MB upper
+   bound because consecutive templates reuse a `TemplateId`. **Requires a mainnet
+   mempool** — regtest *and* signet are near-empty (~0 txs) and mislead; run on
+   mainnet-synced bitcoind, or generate tx load on signet/testnet.
+
+**Live run — attempted, abandoned (2026-11-30).** Tried the live measurement on an 8 GB
+laptop: built IPC-enabled Core v31.0 (matches the vendored capnp schema; #664 would move
+it to v32.1 but isn't merged), ran a **pruned** mainnet node (`prune=10000`). Learned the
+hard way that **pruning saves disk, not IBD time** — a pruned node still does the full
+download+validate from genesis. It reached only **~31% (year 2019)** over several days and
+was repeatedly **OOM-killed** (8 GB, competing with Rust builds + the cache at the
+`dbcache=450` ceiling). The box also hit a disk wall — but from Rust `target/` dirs
+(braidpool/target 41 GB + worktree targets 23 GB), *not* bitcoin (11 GB, pruning working).
+Conclusion: the live run needs a real node (SSD, assumeutxo or an already-synced mainnet),
+not this laptop. Full node-ops writeup in `~/braidpoolnotespttwo/bitcoin-node-operations.md`.
+
+**Verdict: A2b deferred** — ~34 MB worst case (realistically lower) is a nice-to-have, not
+a v0.1 blocker. The deterministic test **already answers the gate**; the live log is
+optional confirmation to be captured by whoever next runs a synced mainnet node. The
+deterministic test stays as a regression guard on the bound. Don't build A2b
+speculatively.
+
+**When revisited, A2b rides on cmempool (#573), not `template_cache` (decided 2026-11-30).**
+The earlier "cache for v0.1, cmempoold for production" framing is superseded. At v0.1
+scale we simply **skip** A2b (the 34 MB doesn't warrant the plumbing). When the committed
+mempool / cmempool (#573) is built, A2b becomes a near-free follow-on: the committed
+mempool is already the authoritative tx source, so the job store can drop its owned tx
+copies and fetch from cmempool on a block-found — getting A2b's memory win *and*
+production correctness without the `template_cache` eviction/lost-block risk. So: do
+**not** build the interim `template_cache` version; A2b waits for #573 and then rides on
+it. Note this also makes "build A2b via cmempool now" a non-starter — cmempool/#573 is
+itself blocked (mstrr roles + two-daemon architecture fork; see
+`~/braidpoolnotespttwo/committed-mempool-and-coinbase.md`).
+
+**Cache vs cmempoold:** for v0.1 the **cache is the right call** — no new dependency,
+in-memory, and the eviction risk is low (cache holds 90 vs the store's 20, and a
+found block is on the latest template and submitted immediately). **cmempoold is the
+more *correct* answer** for the one real risk: if a found block's template was evicted,
+the cache can't rebuild it → **lost block reward**; cmempoold holds the actual mempool
+deterministically and can always rebuild, and the node already depends on it for
+templates (the IPC cost only hits on a block-found — astronomically rare). So: **cache
+for v0.1** (with a *loud* `TemplateEvicted` alert and reference-counted retention so a
+template with an in-flight job is never evicted), **cmempoold as production hardening**
+(Phase 3) to close the lost-block edge. cmempoold is not "better" for v0.1 — it's more
+infra for a rare path — but it is the right long-term answer for never losing a block.
+
 ### A3. Miner Error Rate Tracking
 
 **What it is:** The v0.1 goals require measuring the rate of rejected shares per

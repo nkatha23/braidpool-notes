@@ -87,6 +87,70 @@ The channel type changes from `mpsc::Sender<String>` to `mpsc::Sender<Arc<String
 That touches `ConnectionInfo`, channel creation in `Server`, and the TCP write task in
 `server.rs`. Bounded, low-risk change.
 
+#### Option A — concrete PR scope
+
+Grounded in the real code. The fan-out is `NotifyCmd::SendToAll` in `node/src/stratum.rs`
+(the notifier command loop), **not** `server.rs`:
+
+- Command loop: `while let Some(notification_command) = self.notification_receiver.recv()`
+  (`stratum.rs:2608`) → `match` → `NotifyCmd::SendToAll { .. } =>` (`2611`).
+- The per-miner fan-out: `for (peer_adr, connection_info) in &connection_snapshot`
+  (`2675–2716`). Inside it, for **every** miner it (a) `job_notification.clone()` (2677),
+  (b) rebuilds `JobNotificationResponse` (2678), (c) `serde_json::to_string` (2694),
+  (d) `connection_info.sender.send(..)` (2701). (a)–(c) are identical across miners —
+  `mining.notify` carries no per-connection data (extranonce1 is sent at subscribe).
+- **Precedent:** the `UpdateExtranonce` broadcast (`3010–3035`) *already* serializes once
+  before its loop and clones per send. Option A just makes the job path consistent.
+
+**Split into two PRs** (the channel migration is bigger than "low-risk"):
+
+**PR 1 — serialize-once hoist (do first; ~15 lines, no type change).**
+Move build+serialize out of the loop; keep `Sender<String>`, clone a `String` per send:
+```rust
+// before the for-loop (after `numeric_job_id`, ~line 2674):
+let job_notification_response = JobNotificationResponse {
+    method: "mining.notify".to_string(),
+    params: json!([ numeric_job_id.to_string(), job_notification.prevhash,
+        job_notification.coinbase1, job_notification.coinbase2,
+        job_notification.merkle_branches, job_notification.version,
+        job_notification.nbits, job_notification.ntime, job_notification.clean_jobs ]),
+};
+let job_notification_json = match serde_json::to_string(&job_notification_response) {
+    Ok(json) => Arc::new(json),   // canonical payload the multicast broadcaster will reuse
+    Err(e) => { error!(error = %e, "Failed to serialize job notification; skipping broadcast");
+                continue; }        // see continue-context note below
+};
+for (peer_adr, connection_info) in &connection_snapshot {
+    let connection_id_hex = format!("{:x}", connection_info.connection_id);
+    if let Err(e) = connection_info.sender.send(job_notification_json.as_str().to_owned()).await { /* existing log */ }
+}
+```
+- **Removes:** N−1 `serde_json::to_string` calls + N struct clones. N serializations → 1.
+- **Behavior nuance (call out in PR):** serialize error was per-connection `continue`;
+  now it skips the whole broadcast. Correct — the payload is identical, so a failure
+  fails for everyone.
+- **`continue` context (verified):** the existing `continue`s at `2628/2647/2658` sit in
+  the match-arm body and continue the **`while let` command loop** (abandon this
+  broadcast). The new block sits at the same level (before the `for`), so its `continue`
+  does the same — intended. `Arc` is already imported (`std::sync::Arc`); no new import.
+- **`Arc<String>` now, channel unchanged:** holds the canonical bytes so the multicast
+  broadcaster (D1) can send them as one UDP packet via `Arc::clone` with no re-serialize.
+  Unicast still clones a `String` per send — eliminated by PR 2.
+- **Test:** 3 fake mpsc receivers, fire `SendToAll`, assert all receive the *same* JSON
+  and it parses as a valid `mining.notify`.
+
+**PR 2 — channel migration `Sender<String>` → `Sender<Arc<String>>` (bundle with D1 multicast).**
+Eliminates the per-send `String` clones *and* exposes the shared `Arc` to the broadcaster.
+Blast radius is **not** trivial — verified it touches:
+- `ConnectionInfo.sender` (`stratum.rs:3207`) + `get_channel_for_worker` return (`3480`);
+- the TCP writer task (`~3877`, `write_all(format!("{}\n", message))` → deref `Arc`);
+- the **`DISCONNECT_SIGNAL` sentinel** (`message == DISCONNECT_SIGNAL`, `~3870`) — a magic
+  `String` compared by value; needs an `Arc`-aware compare or a dedicated control variant;
+- ~8 other send sites on this channel (set_difficulty `457/3169`, per-connection responses
+  `425`, upstream job `2911`, errors `3952`, …) — each must wrap its `String` in `Arc`.
+Do this with D1 where the shared `Arc` earns its keep; keeping it out of PR 1 honors the
+small-PR rule.
+
 ### Option B: UDP multicast on LAN
 
 Replace the per-miner TCP send for `mining.notify` with a single UDP multicast packet.
@@ -208,6 +272,93 @@ address routing entirely.
 **Conclusion**: multicast is a LAN/datacenter feature. TCP stays for internet-connected
 miners. The `multicast_group_addr` field in `mining.subscribe` response is optional;
 miners that can't join receive `mining.notify` via TCP as before. No breaking change.
+
+---
+
+## 4b. Security / authentication on real deployments
+
+### Reframe: multicast never goes "on the internet"
+Because IP multicast is physically LAN-only (§4, WAN not viable), "on mainnet" does **not**
+mean multicast over the internet. It means: a mining farm whose LAN uses multicast is
+mining real Bitcoin. Remote miners always reach the pool over **unicast TCP / SV2**
+(authenticated, encrypted); multicast is used **only inside a trusted segment** — a farm's
+own LAN, or the tproxy→ASIC hop. So the security question is scoped to: *within that LAN,
+how do we stop a local attacker from injecting forged `mining.notify` packets?*
+
+### Threat model: DoS, not theft
+A forged multicast job **cannot steal funds**. Every miner still holds its authenticated
+unicast TCP stratum connection, and `mining.submit` / share validation happen there. A
+forged job only makes a miner waste hashing on work the server will reject. Worst case =
+**griefing / wasted hashrate**, not fund loss. That bounds how much machinery is justified.
+
+### Options (ranked)
+1. **HMAC with a pre-shared farm key (simplest, recommended).** Broadcaster tags each
+   packet with `HMAC-SHA256(payload, PSK)`; miners drop anything that doesn't verify.
+   Operator provisions the secret to their own fleet. Cheap, symmetric. Trade-off:
+   symmetric ⇒ a compromised miner could forge — acceptable when the operator already
+   trusts its fleet.
+2. **Commitment via the unicast channel (no new key).** The authenticated TCP path
+   (subscribe/notify) tells each miner "job N has hash H"; the miner accepts the multicast
+   packet only if it matches H. Binds multicast integrity to existing per-connection TCP
+   trust; composes with SV2 Noise on the control plane. Costs a small commitment on TCP.
+3. **Rely on LAN segmentation.** If an attacker is already injecting on the farm's internal
+   network, physical/VLAN security is the control. Pair with TTL=1 so packets never leave
+   the segment.
+4. **Fall back to unicast/SV2 on any untrusted network.** Multicast stays strictly opt-in
+   for trusted segments; anything facing the internet uses unicast. This is the default
+   posture — multicast is enabled on a LAN you control, not a transport you expose.
+
+### Relationship to SV2
+SV2's **Noise protocol** is the authenticated/encrypted answer for *remote* miners
+(unicast). Multicast trades that per-connection crypto for LAN fan-out efficiency. Clean
+hybrid: **SV2/unicast for the control plane + remote miners; multicast for LAN job fan-out,
+with option 1 or 2 for integrity.** The control channel stays the root of trust; multicast
+is just a fast delivery shortcut for the one broadcast message.
+
+### Where this lands in the PR stack
+Auth belongs with the receiver work, when multicast actually *delivers* jobs miners act
+on. The broadcaster is the inert sender (TTL=1, trusted segment) — correct to ship with a
+plain security note ("unauthenticated, LAN-scoped, trusted segment"); implementing
+HMAC/commitment there would be premature. The choice (HMAC-PSK vs unicast-commitment) is
+made when real delivery is wired.
+
+---
+
+## 4c. The receiver reality and the delivery-path decision
+
+**The broadcaster sends to a group nothing can join.** Stock Stratum V1 ASIC firmware
+speaks TCP to a pool; it cannot join a multicast group or parse a UDP `mining.notify`, and
+the fleet can't be reflashed. So the multicast receiver **cannot be the ASIC**. It must be
+a **local proxy on the farm LAN** that joins the group, receives the one job packet, and
+relays it to nearby ASICs over ordinary unicast TCP SV1. Multicast is therefore a
+**pool → farm-proxy** fan-out; **proxy → ASIC stays unicast TCP**, and the ASICs never
+change.
+
+Given a proxy is required anyway, the delivery path is a choice:
+
+| Path | What it means | Verdict |
+|---|---|---|
+| **Tproxy hop** (= §2 Option C) | Fold multicast into the SV2 translator/tproxy's →local-miner fan-out; the tproxy is a real receiver that already exists | ✅ **chosen** — reuses infra; where §1–2 already said multicast belongs |
+| Standalone receiver proxy | A new pool-node multicast-receiver daemon | ❌ rejected — essentially re-implements the tproxy |
+| Broadcaster-only / pause | Ship the sender as a foundation, defer any receiver | the interim state today |
+
+**Decision: pursue multicast at the SV2 tproxy→local-miner hop**, as part of the SV2
+integration (sv2-apps + braidpool), not the pool-node stratum stack. The pool-node
+broadcaster PR stands as a done *sender* foundation, but the *useful* multicast
+(sender→receiver) is built in the SV2 translator, where a receiver exists. See
+`sv2-integration.md`.
+
+**Consequence for the pool-node stack:** the previously-planned pool-node join-protocol
+and nonce-subdivision PRs are **no longer the path** — that work moves to the SV2 tproxy
+hop. The pool-node broadcaster is the last pool-node multicast PR.
+
+**Still gated on measurement.** Before investing in the tproxy multicast fan-out, confirm
+the per-miner send is actually the bottleneck at target scale, using the load tools:
+- **#5** `feat(tools): add stratum V1 load generator` — drives N miners at a submit rate
+  against a live node, CSV output (`cargo run -p stratum-load-gen -- --miners 1000 ...`).
+- **#659** jmeter/groovy load-testing — concurrent-miner scenarios on regtest.
+
+Run these first; let the numbers justify the tproxy multicast work.
 
 ---
 
@@ -522,3 +673,7 @@ when FEC ships.
 | Multicast scoped to LAN/datacenter only | WAN multicast not viable at ISP level |
 | FEC deferred to v0.7, flags bit 1 reserved now | Avoids format break when FEC ships |
 | Load generator as separate workspace crate in `tools/` | No server changes, usable immediately for [#543](https://github.com/braidpool/braidpool/pull/543) benchmarks |
+| Serialize-once split into perf hoist (`Sender<String>`) + channel → `Arc<String>` migration | The channel migration isn't "low-risk": it touches the `DISCONNECT_SIGNAL` sentinel + ~8 send sites. The hoist delivers the N→1 serialization win alone, zero type change, matching the existing `UpdateExtranonce` pattern. |
+| Receiver must be a LAN proxy, not the ASIC | Stock SV1 firmware can't join a multicast group or parse UDP notify, and the fleet can't be reflashed. A proxy joins the group and relays to ASICs over unicast TCP. Multicast = pool→proxy; proxy→ASIC stays TCP. |
+| Multicast pursued at the SV2 tproxy→local-miner hop, not a pool-node receiver | A standalone pool-node receiver would re-implement the tproxy, which already exists. Folds into the SV2 integration. The pool-node broadcaster is the last pool-node multicast PR; join/nonce-subdivision move to the tproxy. |
+| Receiver work gated on load measurement (#5, #659) | Confirm the per-miner send is the real bottleneck before investing in the tproxy multicast fan-out. #5 = stratum V1 load generator; #659 = jmeter/groovy concurrent-miner scenarios. |
